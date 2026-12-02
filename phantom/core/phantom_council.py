@@ -700,7 +700,7 @@ presets:
     parser.add_argument('--model', '-m', type=str, default='llama3',
                         help='Local ollama model name (default: llama3)')
     parser.add_argument('--num-ctx', type=int,
-                        default=int(os.environ.get('OLLAMA_CONTEXT_LENGTH', 16384)),
+                        default=int(os.environ.get('OLLAMA_CONTEXT_LENGTH') or 16384),
                         help='Local model context window in tokens (default: $OLLAMA_CONTEXT_LENGTH or 16384)')
     parser.add_argument('--context', '-c', type=str, default=None,
                         help='Path to folder of personal context files (txt, md)')
