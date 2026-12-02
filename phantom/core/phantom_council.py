@@ -511,7 +511,7 @@ def _ollama_generate(prompt, model, num_ctx, num_predict=None):
             raise
 
 def _split_repo(repo_text, max_chars):
-    files = re.split(r"(?m)^(?==== FILE: )", repo_text)
+    files = re.split(r"(?m)^(?==== (?:FILE: |CONTEXT: |PERSONAL CONTEXT ===))", repo_text)
     pieces = []
     for f in files:
         if not f.strip():
@@ -520,14 +520,14 @@ def _split_repo(repo_text, max_chars):
             pieces.append(f)
             continue
         header, _, body = f.partition("\n")
-        name = header.strip("= ").replace("FILE: ", "")
+        label = header.rstrip().removesuffix("===").rstrip()
         part, start = 1, 0
         while start < len(body):
             end = min(start + max(max_chars - 200, 500), len(body))
             nl = body.rfind("\n", start, end)
             if end < len(body) and nl > start:
                 end = nl + 1
-            pieces.append(f"=== FILE: {name} (part {part}) ===\n{body[start:end]}")
+            pieces.append(f"{label} (part {part}) ===\n{body[start:end]}")
             part, start = part + 1, end
     chunks, cur = [], ""
     for piece in pieces:
