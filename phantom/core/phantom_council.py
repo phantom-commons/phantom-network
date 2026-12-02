@@ -523,7 +523,7 @@ def _split_repo(repo_text, max_chars):
         name = header.strip("= ").replace("FILE: ", "")
         part, start = 1, 0
         while start < len(body):
-            end = min(start + max_chars - 200, len(body))
+            end = min(start + max(max_chars - 200, 500), len(body))
             nl = body.rfind("\n", start, end)
             if end < len(body) and nl > start:
                 end = nl + 1
@@ -541,13 +541,14 @@ def _split_repo(repo_text, max_chars):
 
 def send_local(repo_text, question, model="llama3", num_ctx=16384):
     """Send to local ollama via REST API. No external dependencies."""
-    budget_chars = int((num_ctx - ANSWER_RESERVE) * CHARS_PER_TOKEN)
+    reserve = min(ANSWER_RESERVE, num_ctx // 2)
+    budget_chars = int((num_ctx - reserve) * CHARS_PER_TOKEN)
     if len(repo_text) <= budget_chars:
         prompt = f"{SYSTEM_PROMPT}\n\nREPOSITORY CONTENTS:\n\n{repo_text}\n\nQUESTION: {question}"
         return _ollama_generate(prompt, model, num_ctx)
 
     chunks = _split_repo(repo_text, budget_chars)
-    note_tokens = max(150, (num_ctx - ANSWER_RESERVE) // len(chunks))
+    note_tokens = max(150, (num_ctx - reserve) // len(chunks))
     print(f" Repository is larger than the model's context ({num_ctx} tokens).")
     print(f" Reading it in {len(chunks)} parts. Nothing is trimmed.\n")
 
