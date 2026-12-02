@@ -46,6 +46,11 @@
 #   python phantom_council.py --preset verify
 #   python phantom_council.py --question "Your question here"
 #   python phantom_council.py --preset mirror --context ./conversations
+#   python phantom_council.py --preset council --model qwen3:8b --num-ctx 16384
+#
+# --num-ctx: the local model's context window. If the repository does not
+#   fit, the local node reads it in parts and answers from its notes on
+#   every part — nothing is trimmed, nothing leaves the device.
 #
 # --context: optional folder of personal files (txt, md) loaded as
 #   additional context AFTER the repository. These files are yours —
@@ -83,6 +88,7 @@ import hashlib
 import argparse
 import json
 import re
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 
@@ -472,21 +478,112 @@ def get_client():
     print("   Or: export ANTHROPIC_API_KEY='your-key'  (external, data leaves device)")
     sys.exit(1)
 
-def send_local(repo_text, question, model="llama3"):
+# Local models have small context windows (ollama defaults to 4k-16k
+# tokens). Sending the whole repository in one prompt makes ollama keep
+# only the last N tokens — the principles and most files are silently
+# dropped. So when the repository does not fit, the node reads it in
+# parts: notes on each part against the question, then one answer from
+# all the notes. Nothing is trimmed, nothing leaves the device.
+
+CHARS_PER_TOKEN = 2.5     # conservative for mixed code / Spanish / English
+ANSWER_RESERVE = 4096     # tokens kept free for system prompt, question, answer
+
+def _ollama_generate(prompt, model, num_ctx, num_predict=None):
+    options = {"num_ctx": num_ctx}
+    if num_predict:
+        options["num_predict"] = num_predict
+    body = {"model": model, "prompt": prompt, "stream": False,
+            "think": False, "options": options}
+    for attempt in (1, 2):
+        req = urllib.request.Request(
+            "http://localhost:11434/api/generate",
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"}
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=1800) as r:
+                text = json.loads(r.read())["response"]
+            return re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+        except urllib.error.HTTPError as e:
+            if e.code == 400 and attempt == 1:
+                body.pop("think", None)   # model without a thinking switch
+                continue
+            raise
+
+def _split_repo(repo_text, max_chars):
+    files = re.split(r"(?m)^(?==== FILE: )", repo_text)
+    pieces = []
+    for f in files:
+        if not f.strip():
+            continue
+        if len(f) <= max_chars:
+            pieces.append(f)
+            continue
+        header, _, body = f.partition("\n")
+        name = header.strip("= ").replace("FILE: ", "")
+        part, start = 1, 0
+        while start < len(body):
+            end = min(start + max_chars - 200, len(body))
+            nl = body.rfind("\n", start, end)
+            if end < len(body) and nl > start:
+                end = nl + 1
+            pieces.append(f"=== FILE: {name} (part {part}) ===\n{body[start:end]}")
+            part, start = part + 1, end
+    chunks, cur = [], ""
+    for piece in pieces:
+        if cur and len(cur) + len(piece) > max_chars:
+            chunks.append(cur)
+            cur = ""
+        cur += piece
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+def send_local(repo_text, question, model="llama3", num_ctx=16384):
     """Send to local ollama via REST API. No external dependencies."""
-    prompt = f"{SYSTEM_PROMPT}\n\nREPOSITORY CONTENTS:\n\n{repo_text}\n\nQUESTION: {question}"
-    payload = json.dumps({
-        "model": model,
-        "prompt": prompt,
-        "stream": False
-    }).encode()
-    req = urllib.request.Request(
-        "http://localhost:11434/api/generate",
-        data=payload,
-        headers={"Content-Type": "application/json"}
+    budget_chars = int((num_ctx - ANSWER_RESERVE) * CHARS_PER_TOKEN)
+    if len(repo_text) <= budget_chars:
+        prompt = f"{SYSTEM_PROMPT}\n\nREPOSITORY CONTENTS:\n\n{repo_text}\n\nQUESTION: {question}"
+        return _ollama_generate(prompt, model, num_ctx)
+
+    chunks = _split_repo(repo_text, budget_chars)
+    note_tokens = max(150, (num_ctx - ANSWER_RESERVE) // len(chunks))
+    print(f" Repository is larger than the model's context ({num_ctx} tokens).")
+    print(f" Reading it in {len(chunks)} parts. Nothing is trimmed.\n")
+
+    notes = []
+    for i, chunk in enumerate(chunks, 1):
+        print(f"   part {i}/{len(chunks)}...", flush=True)
+        prompt = (
+            f"You are reading part {i} of {len(chunks)} of the Phantom Network repository.\n"
+            f"Later you will answer this question from your notes on every part:\n\n"
+            f"QUESTION: {question}\n\n"
+            "Write short, specific notes on what THIS part says that matters for the "
+            "question: file names, functions, claims, gaps, contradictions. Quote exact "
+            "names. If nothing in this part matters, write: nothing relevant.\n\n"
+            f"PART {i}:\n\n{chunk}"
+        )
+        notes.append(f"--- Notes on part {i} ---\n{_ollama_generate(prompt, model, num_ctx, note_tokens)}")
+
+    notes_text = "\n\n".join(notes)
+    for _ in range(3):
+        if len(notes_text) <= budget_chars:
+            break
+        groups = _split_repo(notes_text, budget_chars)
+        print(f"   condensing notes ({len(groups)} groups)...", flush=True)
+        notes_text = "\n\n".join(
+            _ollama_generate(
+                f"Condense these notes, keeping every specific name, claim and gap "
+                f"relevant to: {question}\n\n{g}",
+                model, num_ctx, note_tokens * 2)
+            for g in groups)
+
+    prompt = (
+        f"{SYSTEM_PROMPT}\n\nYou read the whole repository in {len(chunks)} parts. "
+        f"These are your notes on every part:\n\n{notes_text}\n\nQUESTION: {question}"
     )
-    with urllib.request.urlopen(req, timeout=300) as r:
-        return json.loads(r.read())["response"]
+    print("   answering...\n", flush=True)
+    return _ollama_generate(prompt, model, num_ctx)
 
 def send_external(client, repo_text, question):
     """Send to Anthropic API."""
@@ -540,7 +637,7 @@ def display_response(response, question, r_hash, preset_name=None):
 # COUNCIL — run all presets in sequence
 # ─────────────────────────────────────────────────────────
 
-def run_council(repo_text, r_hash, client_type, client, model):
+def run_council(repo_text, r_hash, client_type, client, model, num_ctx=16384):
     """Run all active presets in sequence. Full deliberation."""
     external = (client_type == "external")
 
@@ -559,7 +656,7 @@ def run_council(repo_text, r_hash, client_type, client, model):
         if external:
             response = send_external(client, repo_text, question)
         else:
-            response = send_local(repo_text, question, model)
+            response = send_local(repo_text, question, model, num_ctx)
 
         display_response(response, question, r_hash, preset_name=name)
 
@@ -601,6 +698,9 @@ presets:
     parser.add_argument('--repo', '-r', type=str, default='.', help='Path to the repository')
     parser.add_argument('--model', '-m', type=str, default='llama3',
                         help='Local ollama model name (default: llama3)')
+    parser.add_argument('--num-ctx', type=int,
+                        default=int(os.environ.get('OLLAMA_CONTEXT_LENGTH', 16384)),
+                        help='Local model context window in tokens (default: $OLLAMA_CONTEXT_LENGTH or 16384)')
     parser.add_argument('--context', '-c', type=str, default=None,
                         help='Path to folder of personal context files (txt, md)')
     args = parser.parse_args()
@@ -684,7 +784,7 @@ presets:
 
     # Handle council preset — run all presets
     if args.preset == "council":
-        run_council(full_text, r_hash, client_type, client, args.model)
+        run_council(full_text, r_hash, client_type, client, args.model, args.num_ctx)
         sys.exit(0)
 
     # Single preset or custom question
@@ -699,7 +799,7 @@ presets:
     if external:
         response = send_external(client, full_text, question)
     else:
-        response = send_local(full_text, question, args.model)
+        response = send_local(full_text, question, args.model, args.num_ctx)
 
     display_response(response, question, r_hash, preset_name=args.preset)
 
